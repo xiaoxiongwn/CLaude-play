@@ -38,6 +38,8 @@ private data class WavSlice(val sourceOffset: Long, val dataLength: Long, val he
 class MainActivity : Activity() {
     private val io = Executors.newCachedThreadPool()
     private val volumeIo = Executors.newSingleThreadExecutor()
+    private val playIo = Executors.newSingleThreadExecutor()
+    private val playRequest = java.util.concurrent.atomic.AtomicInteger()
     private val renderers = mutableListOf<Renderer>()
     private var selected: Renderer? = null
     private var selectedUri: Uri? = null
@@ -72,7 +74,7 @@ class MainActivity : Activity() {
         fun label(s: String, size: Float, color: Int, bold: Boolean = false) = TextView(this).apply { text=s; textSize=size; setTextColor(color); if (bold) setTypeface(null, 1) }
         root.addView(label("H I F I   M U S I C", 13f, Color.rgb(115,190,165), true))
         root.addView(label("纯粹聆听", 30f, Color.WHITE, true).apply { setPadding(0,12,0,4) })
-        root.addView(label("LOSSLESS NETWORK PLAYER  ·  v0.6.1", 10f, Color.GRAY))
+        root.addView(label("LOSSLESS NETWORK PLAYER  ·  v0.7.1", 10f, Color.GRAY))
         val line = TextView(this).apply { text="────────────────────────────"; setTextColor(Color.DKGRAY); setPadding(0,18,0,18) }; root.addView(line)
         root.addView(label("当前曲目", 12f, Color.GRAY, true))
         songText = label(selectedName, 19f, Color.WHITE, true).apply { setPadding(0,8,0,18) }; root.addView(songText)
@@ -83,8 +85,18 @@ class MainActivity : Activity() {
         cueSpinner.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
             override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
             override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: android.view.View?, position: Int, id: Long) {
-                selectedCueTrack = cueTracks.getOrNull(position)
-                selectedCueTrack?.let { selectedName = it.title; songText.text = it.title }
+                val track = cueTracks.getOrNull(position)
+                if (track != null) {
+                    if (track.number == selectedCueTrack?.number) return
+                    selectedCueTrack = track; selectedName = track.title
+                } else {
+                    val item = playlist.getOrNull(position) ?: return
+                    if (item.first == selectedUri) return
+                    selectedUri = item.first; selectedName = item.second
+                }
+                songText.text = selectedName
+                currentPositionSeconds = 0L
+                if (selected != null && selectedUri != null) playToRenderer()
             }
         }
         root.addView(cueSpinner, LinearLayout.LayoutParams(-1, 52))
@@ -162,7 +174,7 @@ class MainActivity : Activity() {
                 selectedName = playlist.first().second
                 songText.text = selectedName
                 cueTracks.clear(); selectedCueTrack = null
-                cueSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, listOf("普通播放列表（${playlist.size} 首）"))
+                cueSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, playlist.map { it.second })
                 status("已加入 ${playlist.size} 首歌曲，可使用上一首 / 下一首切换")
             } else status("没有选择可播放的音频文件")
             return
@@ -421,10 +433,14 @@ class MainActivity : Activity() {
         }
         status("正在建立原始文件网络传输…")
         startKeepAlive()
-        io.execute {
+        val cueTrack = selectedCueTrack
+        val songName = selectedName
+        val request = playRequest.incrementAndGet()
+        playIo.execute {
+            if (request != playRequest.get()) return@execute
             try {
+                stopAndWait(r)
                 httpServer?.stopServer()
-                val cueTrack = selectedCueTrack
                 val dsf = disc?.let { d -> DsfStream(d, d.tracks.first { it.number == trackNumber }) }
                 val slice = if (dsf == null && cueTrack != null) {
                     if (!queryName(uri).substringAfterLast('.', "").equals("wav", true)) throw IOException("当前 CUE 分轨播放先支持 WAV 音频；FLAC 分轨将在后续版本加入")
@@ -437,21 +453,110 @@ class MainActivity : Activity() {
                 httpServer = LocalAudioServer(this, uri, mime, slice, dsf).also { it.start() }
                 val host = wifiIpv4() ?: throw IOException("未获取到 Wi-Fi 地址。请确认手机已连接路由器，而不是仅开启移动数据。")
                 val streamUrl = "http://$host:8765/audio.$ext?t=${System.currentTimeMillis()}"
-                val title = xml(selectedName)
+                val title = xml(songName)
                 val didl = "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\"><item id=\"0\" parentID=\"-1\" restricted=\"1\"><dc:title>$title</dc:title><upnp:class>object.item.audioItem.musicTrack</upnp:class><res protocolInfo=\"http-get:*:$mime:*\">$streamUrl</res></item></DIDL-Lite>"
-                try { soap(r, "Stop", "<InstanceID>0</InstanceID>") } catch (_: Exception) {}
-                soap(r, "SetAVTransportURI", "<InstanceID>0</InstanceID><CurrentURI>${xml(streamUrl)}</CurrentURI><CurrentURIMetaData>${xml(didl)}</CurrentURIMetaData>")
-                soap(r, "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>")
+                retry { soap(r, "SetAVTransportURI", "<InstanceID>0</InstanceID><CurrentURI>${xml(streamUrl)}</CurrentURI><CurrentURIMetaData>${xml(didl)}</CurrentURIMetaData>") }
+                retry { soap(r, "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>") }
                 activateMediaSession()
                 status("已向 ${r.name} 发送播放命令。手机地址：$host；正在等待音箱读取文件…")
                 Thread.sleep(700)
                 val state = getTransportState(r)
                 status("音箱反馈：$state。若没有声音，请检查音箱是否能访问手机的局域网地址 $host")
+                val knownSeconds = when {
+                    dsf != null -> (disc!!.tracks.first { it.number == trackNumber }.frameCount / 75).toLong()
+                    slice != null -> slice.dataLength / readWavInfo(uri).byteRate
+                    else -> 0L
+                }
+                io.execute { watchForTrackEnd(r, request, knownSeconds) }
             } catch (e: Exception) { status("播放失败：${e.message}") }
         }
     }
+
+    /** 轮询音箱：一首播到结尾后自动切到下一首。新的播放请求或停止操作会结束监视。 */
+    private fun watchForTrackEnd(r: Renderer, request: Int, knownSeconds: Long) {
+        var duration = knownSeconds
+        var position = 0L
+        var playedMillis = 0L
+        var last = android.os.SystemClock.elapsedRealtime()
+        var wasPlaying = false
+        var idleCount = 0
+        var stuckCount = 0
+        fun seconds(response: String, name: String): Long {
+            val m = Regex("<$name>(\\d+):(\\d{2}):(\\d{2})").find(response) ?: return 0L
+            return m.groupValues[1].toLong() * 3600 + m.groupValues[2].toLong() * 60 + m.groupValues[3].toLong()
+        }
+        while (request == playRequest.get()) {
+            try {
+                Thread.sleep(1000)
+                val info = soap(r, "GetTransportInfo", "<InstanceID>0</InstanceID>")
+                val state = Regex("<CurrentTransportState>(.*?)</CurrentTransportState>").find(info)?.groupValues?.get(1)?.trim()?.uppercase() ?: "UNKNOWN"
+                val now = android.os.SystemClock.elapsedRealtime()
+                val elapsed = now - last
+                last = now
+                // 位置查询失败不影响状态判断
+                val where = try { soap(r, "GetPositionInfo", "<InstanceID>0</InstanceID>") } catch (_: IOException) { "" }
+                val current = seconds(where, "RelTime")
+                if (duration <= 0) duration = seconds(where, "TrackDuration")
+                if (state == "PLAYING") {
+                    wasPlaying = true; idleCount = 0; playedMillis += elapsed
+                    stuckCount = if (current > 0 && current == position) stuckCount + 1 else 0
+                    if (current > 0) position = current
+                } else idleCount++
+                if (!wasPlaying) continue
+
+                val reached = maxOf(position, playedMillis / 1000)
+                val nearEnd = duration > 0 && reached >= duration - 8
+                val stopped = state == "STOPPED" || state == "NO_MEDIA_PRESENT"
+                status("播放监视：$state  ${reached}秒 / ${duration}秒")
+                val finished =
+                    // 接近结尾后停下（有些音箱对 DSF 报告的不是 STOPPED）
+                    (nearEnd && idleCount >= 3 && state != "PAUSED_PLAYBACK") ||
+                    (duration > 0 && reached >= duration - 2 && idleCount >= 3) ||
+                    // 仍报告“播放中”，但进度已停在结尾或明显超时
+                    (duration > 0 && state == "PLAYING" && ((nearEnd && stuckCount >= 5) || playedMillis / 1000 >= duration + 10)) ||
+                    (duration <= 0 && stopped && idleCount >= 2 && reached > 10)
+                if (finished) {
+                    runOnUiThread { if (request == playRequest.get()) playNextAutomatically() }
+                    return
+                }
+                if (stopped && idleCount >= 3 && !nearEnd) {
+                    status("播放在 ${reached}秒 / ${duration}秒 处停止，不自动切歌")
+                    return
+                }
+            } catch (_: InterruptedException) { return }
+            catch (_: Exception) { }   // 偶尔的网络超时，下一轮再查
+        }
+    }
+
+    private fun playNextAutomatically() {
+        val hasNext = if (cueTracks.isNotEmpty())
+            cueTracks.indexOfFirst { it.number == selectedCueTrack?.number } < cueTracks.lastIndex
+        else playlist.indexOfFirst { it.first == selectedUri } in 0 until playlist.lastIndex
+        if (hasNext) changeCueTrack(1) else { status("全部曲目播放完毕"); deactivateMediaSession(); stopKeepAlive() }
+    }
+
+    private fun stopAndWait(r: Renderer) {
+        try {
+            soap(r, "Stop", "<InstanceID>0</InstanceID>")
+            for (i in 0 until 25) {
+                val info = soap(r, "GetTransportInfo", "<InstanceID>0</InstanceID>")
+                if (info.contains(">STOPPED<") || info.contains(">NO_MEDIA_PRESENT<")) break
+                Thread.sleep(200)
+            }
+        } catch (_: Exception) { }   // 空闲时有些音箱会拒绝 Stop
+    }
+
+    /** 音箱切换状态时可能暂时拒绝命令，稍等后重试。 */
+    private fun retry(block: () -> Unit) {
+        for (i in 1..4) {
+            try { block(); return } catch (_: IOException) { Thread.sleep(500) }
+        }
+        block()
+    }
+
     private fun transport(action: String) {
         val r=selected ?: run { status("请先搜索音箱"); return }
+        if (action == "Stop") playRequest.incrementAndGet()
         io.execute {
             try {
                 val extra=if(action=="Play") "<Speed>1</Speed>" else ""
@@ -486,6 +591,7 @@ class MainActivity : Activity() {
         currentPositionSeconds = 0L
         selectedName = playlist[next].second
         songText.text = selectedName
+        cueSpinner.setSelection(next)
         playToRenderer()
     }
 
@@ -690,16 +796,17 @@ class MainActivity : Activity() {
                 .filterIsInstance<Inet4Address>().firstOrNull { !it.isLoopbackAddress }?.hostAddress
         } catch (_: Exception) { null }
     }
-    override fun onDestroy() { httpServer?.stopServer(); try { multicastLock?.release() } catch (_:Exception) {}; mediaSession?.release(); io.shutdownNow(); volumeIo.shutdownNow(); super.onDestroy() }
+    override fun onDestroy() { httpServer?.stopServer(); try { multicastLock?.release() } catch (_:Exception) {}; mediaSession?.release(); io.shutdownNow(); playIo.shutdownNow(); volumeIo.shutdownNow(); super.onDestroy() }
 }
 
 private class LocalAudioServer(private val context: Context, private val uri: Uri, private val mimeType: String, private val slice: WavSlice? = null, private val dsf: DsfStream? = null) {
     @Volatile private var running=false
     private var server: ServerSocket?=null
+    private val clients = java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<Socket, Boolean>())
     fun start() {
         server=ServerSocket().apply { reuseAddress = true; bind(java.net.InetSocketAddress("0.0.0.0", 8765), 8) }; running=true
         Thread {
-            while(running) try { val client=server!!.accept(); Thread { serve(client) }.start() } catch (_:Exception) { if(running) continue }
+            while(running) try { val client=server!!.accept(); clients.add(client); Thread { try { serve(client) } finally { clients.remove(client) } }.start() } catch (_:Exception) { if(running) continue }
         }.start()
     }
     private fun serve(socket: Socket) {
@@ -775,7 +882,7 @@ private class LocalAudioServer(private val context: Context, private val uri: Ur
             }
         }
     }
-    fun stopServer() { running=false; try { server?.close() } catch (_:Exception) {} }
+    fun stopServer() { running=false; try { server?.close() } catch (_:Exception) {}; clients.forEach { try { it.close() } catch (_:Exception) {} } }
 }
 
 private fun <T> openRandomReader(context: Context, uri: Uri, block: (RandomReader) -> T): T {
